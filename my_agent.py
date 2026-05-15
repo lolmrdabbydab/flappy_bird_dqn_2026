@@ -234,13 +234,19 @@ if __name__ == '__main__':
     parser.add_argument('--level', type=int, default=1)
     parser.add_argument('--episodes', type=int, default=2000)
     parser.add_argument('--show', action='store_true')   # show pygame window (slow)
-    parser.add_argument('--load', type=str, default=None)       
+    parser.add_argument('--load', type=str, default=None)
     parser.add_argument('--eps_start', type=float, default=None)
+    parser.add_argument('--game_length', type=int, default=50)  # ep cap (50=Lv5, 100=Lv6)
+    parser.add_argument('--mix', action='store_true')           # mix Lv5+Lv6 training, eval on Lv6
     args = parser.parse_args()
 
     # -= Training =-
-    # game_length=50 -> bird practises long streaks (matches Lv5 Gradescope eval)
-    env = FlappyBirdEnv(config_file_path='config.yml', show_screen=args.show, level=args.level, game_length=50)
+    # game_length: 50 (Lv5) or 100 (Lv6) -> match Gradescope eval setting
+    env = FlappyBirdEnv(config_file_path='config.yml', show_screen=args.show, level=args.level, game_length=args.game_length)
+    # mix mode -> two envs for random level per ep, eval on Lv6
+    if args.mix:
+        env5 = FlappyBirdEnv(config_file_path='config.yml', show_screen=False, level=5, game_length=50)
+        env6 = FlappyBirdEnv(config_file_path='config.yml', show_screen=False, level=6, game_length=100)
     agent = MyAgent(show_screen=args.show, load_model_path=args.load)
 
     # fixed eval seeds -> deterministic, fair compare across snapshots, Gradescope-like
@@ -261,13 +267,15 @@ if __name__ == '__main__':
     eval_every = 50                     # run eval batch every N eps
 
     # -= Robust eval -> fresh seeds, fixed across runs (Gradescope-like) =-
+    # in mix mode -> eval on Lv6 specifically (the bonus target)
+    eval_env = env6 if args.mix else env
     def run_eval():
         agent.mode = 'eval'
         sc = []
         for sd in EVAL_SEEDS:
-            env.reset_random_seed(sd)
-            env.play(player=agent)
-            sc.append(env.score)
+            eval_env.reset_random_seed(sd)
+            eval_env.play(player=agent)
+            sc.append(eval_env.score)
         agent.mode = 'train'
         return sc
 
@@ -279,7 +287,12 @@ if __name__ == '__main__':
         print(f'Baseline loaded: mean={best_eval_mean:.2f} max={best_eval_max} scores={init_scores}')
 
     for episode in range(args.episodes):
-        env.play(player=agent)
+        # mix mode -> rand pick Lv5 or Lv6 each ep
+        if args.mix:
+            train_env = env5 if random.random() < 0.5 else env6
+        else:
+            train_env = env
+        train_env.play(player=agent)
 
         # env.score has the score value from the last play
         # env.mileage has the mileage value from the last play
@@ -309,7 +322,8 @@ if __name__ == '__main__':
                 print(f'  *** ep {episode+1} new best: mean={mean_eval:.2f} max={max_eval} scores={eval_scores} ***')
 
         if (episode + 1) % 50 == 0 or episode < 5:
-            print(f'ep {episode+1:4d} | tr_sc {env.score:3d} | mile {env.mileage:5d} | best mean={best_eval_mean:.2f} max={best_eval_max} | eps {agent.epsilon:.4f}')
+            lvl_tag = ('5' if train_env is env5 else '6') if args.mix else str(args.level)
+            print(f'ep {episode+1:4d} | lv{lvl_tag} | tr_sc {train_env.score:3d} | mile {train_env.mileage:5d} | best mean={best_eval_mean:.2f} max={best_eval_max} | eps {agent.epsilon:.4f}')
 
     # the below resembles how we evaluate your agent
     env2 = FlappyBirdEnv(config_file_path='config.yml', show_screen=False, level=args.level)

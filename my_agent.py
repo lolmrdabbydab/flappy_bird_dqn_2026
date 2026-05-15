@@ -10,6 +10,7 @@ import random
 # -= Constants =-
 NUM_ACTIONS = 2     # jump=0, do_nothing=1 (quit_game=2 ignored - human only)
 VEL_NORM = 20.0     # rough cap on |bird_velocity| for normalisin
+INPUT_DIM = 7       # bird (y, v) + pipe (dx, gap_top, gap_bot) + margins (top, bot)
 
 
 class MyAgent:
@@ -21,10 +22,10 @@ class MyAgent:
         else:
             self.mode = mode
 
-        # -= Hyperparams =-
-        self.epsilon = 0.1              # eps-greedy explor prob
-        self.epsilon_min = 0.01         # floor - keep some explor late
-        self.epsilon_decay = 0.999      # slower decay - was too aggressive
+        # -= Hyperparams =- (tuned per HELPFUL_ADVICE: low eps, lower LR)
+        self.epsilon = 0.05             # eps-greedy explor prob (delicate game - advice #8)
+        self.epsilon_min = 0.001        # very low floor
+        self.epsilon_decay = 0.9995     # slow decay
         self.discount_factor = 0.95     # gamma
         self.n = 64                     # minibatch size
         self.capacity = 10000           # mem D capacity
@@ -34,10 +35,10 @@ class MyAgent:
         self.storage = deque(maxlen=self.capacity)
 
         # -= Networks =-
-        # Q (predict + update)
-        self.network = MLPRegression(input_dim=5, output_dim=NUM_ACTIONS, learning_rate=1e-3)
+        # Q (predict + update) - LR 5e-4 (advice #9: try 1e-3 then go lower)
+        self.network = MLPRegression(input_dim=INPUT_DIM, output_dim=NUM_ACTIONS, learning_rate=5e-4)
         # Q_f (fixed target, periodic sync from Q)
-        self.network2 = MLPRegression(input_dim=5, output_dim=NUM_ACTIONS, learning_rate=1e-3)
+        self.network2 = MLPRegression(input_dim=INPUT_DIM, output_dim=NUM_ACTIONS, learning_rate=5e-4)
         # init Q_f's params w Q's
         MyAgent.update_network_model(net_to_update=self.network2, net_as_source=self.network)
 
@@ -46,12 +47,15 @@ class MyAgent:
             self.load_model(load_model_path)
 
     # -= Helper: BUILD_STATE =-
-    # raw state dict -> phi (5 floats, normalised)
+    # raw state dict -> phi (7 floats, normalised)
+    # = bird abs (y, v) + pipe abs (dx, top, bot) + signed margins (top, bot)
+    # both abs + relative -> network gets offscreen awareness AND direct danger signal
     def build_state(self, state: dict) -> np.ndarray:
         sw = state['screen_width']
         sh = state['screen_height']
         bx = state['bird_x']
         by = state['bird_y']
+        bh = state['bird_height']
         bv = state['bird_velocity']
 
         # find next pipe (one ahead of bird, not yet passed)
@@ -61,49 +65,62 @@ class MyAgent:
                 if next_pipe is None or p['x'] < next_pipe['x']:
                     next_pipe = p
 
-        if next_pipe is None:   # no pipe ahead -> safe defaults (gap = full screen, pipe far)
+        if next_pipe is None:   # no pipe ahead -> open screen
             pipe_dx = 1.0
-            gap_top = 0.0
-            gap_bot = 1.0
+            gap_top_y = 0.0     # no top obstacle
+            gap_bot_y = sh      # no bot obstacle
         else:
             pipe_dx = (next_pipe['x'] - bx) / sw
-            gap_top = next_pipe['top'] / sh
-            gap_bot = next_pipe['bottom'] / sh
+            gap_top_y = next_pipe['top']
+            gap_bot_y = next_pipe['bottom']
+
+        # signed safety margins (+ve = safe, -ve = bird inside pipe zone)
+        top_margin = (by - gap_top_y) / sh          # bird below top pipe? +ve safe
+        bot_margin = (gap_bot_y - by - bh) / sh     # bird above bot pipe? +ve safe
 
         phi = np.array([
-            by / sh,        # bird y norm
-            bv / VEL_NORM,  # bird vel norm
-            pipe_dx,        # x dist to pipe
-            gap_top,        # gap top y
-            gap_bot,        # gap bot y
+            by / sh,            # bird y abs (offscreen awareness)
+            bv / VEL_NORM,      # bird vel norm
+            pipe_dx,            # x dist to pipe
+            gap_top_y / sh,     # gap top abs
+            gap_bot_y / sh,     # gap bot abs
+            top_margin,         # signed top danger margin
+            bot_margin,         # signed bot danger margin
         ], dtype=np.float32)
         return phi
 
-    # -= Helper: REWARD =-
-    # alive: +1 base - 0.5 * |bird_centre - gap_centre|/sh (alignment shaping)
-    # hit_pipe: -5; offscreen: -10 (off-screen worse - agent didn't try)
+    # -= Helper: REWARD =- (advice #5: graded hit_pipe by section)
+    # alive: +1 - 0.5*|bird_centre - gap_centre|/sh  -> [0.5, 1.0]
+    # hit_pipe: -2 - 6*offset/sh  -> [-2, -5] (close to gap = small penalty)
+    # offscreen: -10 (worst - agent didn't try)
     def reward(self, state: dict, phi: np.ndarray) -> float:
         dt = state['done_type']
-        if dt == 'hit_pipe':
-            return -5.0
+        sh = state['screen_height']
+        bx = state['bird_x']
+        bird_centre = state['bird_y'] + state['bird_height'] / 2
+
         if dt == 'offscreen':
             return -10.0
-        # alive -> base + alignment shaping
-        sh = state['screen_height']
-        bird_centre = state['bird_y'] + state['bird_height'] / 2
-        # find next pipe for gap centre (mirror build_state logic)
-        next_pipe = None
-        bx = state['bird_x']
+
+        # find the pipe near the bird (for both hit grading + alive shaping)
+        near_pipe = None
         for p in state['pipes']:
             if p['x'] + p['width'] >= bx:
-                if next_pipe is None or p['x'] < next_pipe['x']:
-                    next_pipe = p
-        if next_pipe is None:
+                if near_pipe is None or p['x'] < near_pipe['x']:
+                    near_pipe = p
+        if near_pipe is None:
             gap_centre = sh / 2     # no pipe -> aim for screen mid
         else:
-            gap_centre = (next_pipe['top'] + next_pipe['bottom']) / 2
-        align = abs(bird_centre - gap_centre) / sh  # 0 perfect -> ~1 far
-        return 1.0 - 0.5 * align    # reward in ~[0.5, 1.0] (v6 baseline)
+            gap_centre = (near_pipe['top'] + near_pipe['bottom']) / 2
+
+        if dt == 'hit_pipe':
+            # graded: hit close to gap centre = nearly made it (-2); hit far = -5
+            offset = abs(bird_centre - gap_centre) / sh
+            return -2.0 - 6.0 * offset      # range ~[-2, -5]
+
+        # alive -> base + alignment shaping
+        align = abs(bird_centre - gap_centre) / sh
+        return 1.0 - 0.5 * align    # range ~[0.5, 1.0]
 
     # -= Helper: ONEHOT =-
     # action int -> binary mask of len NUM_ACTIONS (mask for fit_step W)
@@ -249,9 +266,9 @@ if __name__ == '__main__':
         env6 = FlappyBirdEnv(config_file_path='config.yml', show_screen=False, level=6, game_length=100)
     agent = MyAgent(show_screen=args.show, load_model_path=args.load)
 
-    # fixed eval seeds -> deterministic, fair compare across snapshots, Gradescope-like
+    # 20 fixed eval seeds -> deterministic, fair compare, larger sample for stable median
     _eval_rng = random.Random(42)
-    EVAL_SEEDS = [_eval_rng.randint(0, 9999) for _ in range(10)]
+    EVAL_SEEDS = [_eval_rng.randint(0, 9999) for _ in range(20)]
     # sync Q_f w loaded Q + override eps if continuing training
     if args.load is not None:
         MyAgent.update_network_model(net_to_update=agent.network2, net_as_source=agent.network)
@@ -260,11 +277,12 @@ if __name__ == '__main__':
         agent.epsilon = args.eps_start
         print(f'Override eps_start = {agent.epsilon}')
 
-    best_eval_mean = -float('inf')      # save model only on eval improvement
-    best_eval_max = -float('inf')       # track max too (Lv5 grading uses max)
+    best_eval_median = -float('inf')    # primary save criterion (Lv6 uses median)
+    best_eval_mean = -float('inf')      # tiebreaker
+    best_eval_max = -float('inf')       # diagnostic
     sync_every = 5                      # Q_f <- Q every N eps
     clear_every = 5                     # wipe D every N eps (stored q's grow stale)
-    eval_every = 50                     # run eval batch every N eps
+    eval_every = 100                    # run eval batch every N eps (20 eps takes longer)
 
     # -= Robust eval -> fresh seeds, fixed across runs (Gradescope-like) =-
     # in mix mode -> eval on Lv6 specifically (the bonus target)
@@ -282,9 +300,10 @@ if __name__ == '__main__':
     # -= Init best from loaded model =-
     if args.load is not None:
         init_scores = run_eval()
+        best_eval_median = float(np.median(init_scores))
         best_eval_mean = float(np.mean(init_scores))
         best_eval_max = int(np.max(init_scores))
-        print(f'Baseline loaded: mean={best_eval_mean:.2f} max={best_eval_max} scores={init_scores}')
+        print(f'Baseline loaded: median={best_eval_median:.1f} mean={best_eval_mean:.2f} max={best_eval_max}')
 
     for episode in range(args.episodes):
         # mix mode -> rand pick Lv5 or Lv6 each ep
@@ -308,22 +327,26 @@ if __name__ == '__main__':
         if (episode + 1) % sync_every == 0:
             MyAgent.update_network_model(net_to_update=agent.network2, net_as_source=agent.network)
 
-        # periodic greedy eval -> store best model based on your judgement
+        # periodic greedy eval -> save by MEDIAN (Lv6 metric), tiebreak by mean
         if (episode + 1) % eval_every == 0:
             eval_scores = run_eval()
+            median_eval = float(np.median(eval_scores))
             mean_eval = float(np.mean(eval_scores))
             max_eval = int(np.max(eval_scores))
-            # save if EITHER mean OR max improves (Lv5 cares about max, Lv1-2 about mean)
-            improved = mean_eval > best_eval_mean or max_eval > best_eval_max
+            improved = (
+                median_eval > best_eval_median
+                or (median_eval == best_eval_median and mean_eval > best_eval_mean)
+            )
             if improved:
-                best_eval_mean = max(best_eval_mean, mean_eval)
+                best_eval_median = median_eval
+                best_eval_mean = mean_eval
                 best_eval_max = max(best_eval_max, max_eval)
                 agent.save_model(path='my_model.ckpt')
-                print(f'  *** ep {episode+1} new best: mean={mean_eval:.2f} max={max_eval} scores={eval_scores} ***')
+                print(f'  *** ep {episode+1} new best: median={median_eval:.1f} mean={mean_eval:.2f} max={max_eval} scores={sorted(eval_scores, reverse=True)} ***')
 
-        if (episode + 1) % 50 == 0 or episode < 5:
+        if (episode + 1) % 100 == 0 or episode < 5:
             lvl_tag = ('5' if train_env is env5 else '6') if args.mix else str(args.level)
-            print(f'ep {episode+1:4d} | lv{lvl_tag} | tr_sc {train_env.score:3d} | mile {train_env.mileage:5d} | best mean={best_eval_mean:.2f} max={best_eval_max} | eps {agent.epsilon:.4f}')
+            print(f'ep {episode+1:5d} | lv{lvl_tag} | tr_sc {train_env.score:3d} | mile {train_env.mileage:5d} | best med={best_eval_median:.1f} mean={best_eval_mean:.2f} max={best_eval_max} | eps {agent.epsilon:.4f}')
 
     # the below resembles how we evaluate your agent
     env2 = FlappyBirdEnv(config_file_path='config.yml', show_screen=False, level=args.level)

@@ -10,7 +10,6 @@ import random
 # -= Constants =-
 NUM_ACTIONS = 2     # jump=0, do_nothing=1 (quit_game=2 ignored - human only)
 VEL_NORM = 20.0     # rough cap on |bird_velocity| for normalisin
-INPUT_DIM = 8       # bird_y, bird_v, p1_dx, p1_top, p1_bot, p2_dx, p2_top, p2_bot
 
 
 class MyAgent:
@@ -36,9 +35,9 @@ class MyAgent:
 
         # -= Networks =-
         # Q (predict + update)
-        self.network = MLPRegression(input_dim=INPUT_DIM, output_dim=NUM_ACTIONS, learning_rate=1e-3)
+        self.network = MLPRegression(input_dim=5, output_dim=NUM_ACTIONS, learning_rate=1e-3)
         # Q_f (fixed target, periodic sync from Q)
-        self.network2 = MLPRegression(input_dim=INPUT_DIM, output_dim=NUM_ACTIONS, learning_rate=1e-3)
+        self.network2 = MLPRegression(input_dim=5, output_dim=NUM_ACTIONS, learning_rate=1e-3)
         # init Q_f's params w Q's
         MyAgent.update_network_model(net_to_update=self.network2, net_as_source=self.network)
 
@@ -47,7 +46,7 @@ class MyAgent:
             self.load_model(load_model_path)
 
     # -= Helper: BUILD_STATE =-
-    # raw state dict -> phi (8 floats, normalised): bird + next 2 pipes for look-ahead
+    # raw state dict -> phi (5 floats, normalised)
     def build_state(self, state: dict) -> np.ndarray:
         sw = state['screen_width']
         sh = state['screen_height']
@@ -55,30 +54,28 @@ class MyAgent:
         by = state['bird_y']
         bv = state['bird_velocity']
 
-        # collect upcoming pipes (right edge still in front of bird), sorted by x
-        upcoming = [p for p in state['pipes'] if p['x'] + p['width'] >= bx]
-        upcoming.sort(key=lambda p: p['x'])
+        # find next pipe (one ahead of bird, not yet passed)
+        next_pipe = None
+        for p in state['pipes']:
+            if p['x'] + p['width'] >= bx:   # pipe's right edge still in front of bird
+                if next_pipe is None or p['x'] < next_pipe['x']:
+                    next_pipe = p
 
-        # encode each pipe as (dx, gap_top, gap_bot) - default = "no pipe far away"
-        def enc(p):
-            if p is None:
-                return 1.0, 0.0, 1.0    # far + full screen gap
-            return (p['x'] - bx) / sw, p['top'] / sh, p['bottom'] / sh
-
-        p1 = upcoming[0] if len(upcoming) >= 1 else None
-        p2 = upcoming[1] if len(upcoming) >= 2 else None
-        p1_dx, p1_top, p1_bot = enc(p1)
-        p2_dx, p2_top, p2_bot = enc(p2)
+        if next_pipe is None:   # no pipe ahead -> safe defaults (gap = full screen, pipe far)
+            pipe_dx = 1.0
+            gap_top = 0.0
+            gap_bot = 1.0
+        else:
+            pipe_dx = (next_pipe['x'] - bx) / sw
+            gap_top = next_pipe['top'] / sh
+            gap_bot = next_pipe['bottom'] / sh
 
         phi = np.array([
             by / sh,        # bird y norm
             bv / VEL_NORM,  # bird vel norm
-            p1_dx,          # next pipe x dist
-            p1_top,         # next pipe gap top
-            p1_bot,         # next pipe gap bot
-            p2_dx,          # 2nd pipe x dist (look-ahead)
-            p2_top,         # 2nd pipe gap top
-            p2_bot,         # 2nd pipe gap bot
+            pipe_dx,        # x dist to pipe
+            gap_top,        # gap top y
+            gap_bot,        # gap bot y
         ], dtype=np.float32)
         return phi
 
@@ -237,17 +234,37 @@ if __name__ == '__main__':
     parser.add_argument('--level', type=int, default=1)
     parser.add_argument('--episodes', type=int, default=2000)
     parser.add_argument('--show', action='store_true')   # show pygame window (slow)
+    parser.add_argument('--load', type=str, default=None)       # continue from existing ckpt
+    parser.add_argument('--eps_start', type=float, default=None) # override initial eps
     args = parser.parse_args()
 
     # -= Training =-
     env = FlappyBirdEnv(config_file_path='config.yml', show_screen=args.show, level=args.level, game_length=10)
-    agent = MyAgent(show_screen=args.show)
+    agent = MyAgent(show_screen=args.show, load_model_path=args.load)
+    # sync Q_f w loaded Q + override eps if continuing training
+    if args.load is not None:
+        MyAgent.update_network_model(net_to_update=agent.network2, net_as_source=agent.network)
+        print(f'Loaded weights from {args.load}')
+    if args.eps_start is not None:
+        agent.epsilon = args.eps_start
+        print(f'Override eps_start = {agent.epsilon}')
 
     best_eval_mean = -float('inf')      # save model only on eval improvement
     sync_every = 5                      # Q_f <- Q every N eps
     clear_every = 5                     # wipe D every N eps (stored q's grow stale)
     eval_every = 50                     # run eval batch every N eps
     eval_episodes = 5                   # greedy eval games per check
+
+    # -= Init best from loaded model =- (so continuation only saves if it beats baseline)
+    if args.load is not None:
+        agent.mode = 'eval'
+        init_scores = []
+        for _ in range(eval_episodes):
+            env.play(player=agent)
+            init_scores.append(env.score)
+        agent.mode = 'train'
+        best_eval_mean = float(np.mean(init_scores))
+        print(f'Baseline eval mean of loaded model: {best_eval_mean:.2f} scores={init_scores}')
 
     for episode in range(args.episodes):
         env.play(player=agent)

@@ -291,6 +291,29 @@ if __name__ == '__main__':
     clear_every = 5                     # wipe D every N eps (stored q's grow stale)
     eval_every = 100                    # run eval batch every N eps (20 eps takes longer)
 
+    # -= Hard-example mining (L) =-
+    # periodically find seeds where bird fails -> oversample them during training
+    # eval set (EVAL_SEEDS) stays separate so we never train on the test
+    hard_refresh_every = 500            # rebuild hard pool every N eps
+    hard_pool_size = 20                 # keep N worst seeds
+    hard_prob = 0.5                     # P(use hard seed) per Lv6 ep
+    hard_seeds = []
+    _hard_rng = random.Random()         # fresh randomness for candidate seeds
+
+    def refresh_hard_seeds():
+        if not args.mix:                # only meaningful in mix mode -> Lv6 target
+            return []
+        cand = [_hard_rng.randint(0, 9999) for _ in range(50)]
+        agent.mode = 'eval'
+        scored = []
+        for sd in cand:
+            env6.reset_random_seed(sd)
+            env6.play(player=agent)
+            scored.append((sd, env6.score))
+        agent.mode = 'train'
+        scored.sort(key=lambda x: x[1])      # ascending - hardest first
+        return [s for s, _ in scored[:hard_pool_size]]
+
     # -= Robust eval -> fresh seeds, fixed across runs (Gradescope-like) =-
     # in mix mode -> eval on Lv6 specifically (the bonus target)
     eval_env = env6 if args.mix else env
@@ -318,6 +341,10 @@ if __name__ == '__main__':
             train_env = env5 if random.random() < 0.5 else env6
         else:
             train_env = env
+
+        # hard-example mining -> if training Lv6 + have hard pool -> sometimes use a hard seed
+        if hard_seeds and train_env is env6 and random.random() < hard_prob:
+            train_env.reset_random_seed(random.choice(hard_seeds))
         train_env.play(player=agent)
 
         # env.score has the score value from the last play
@@ -333,6 +360,12 @@ if __name__ == '__main__':
         # you'd want to update the fixed Q-target network (Q_f) with Q's model parameter after one or a few episodes
         if (episode + 1) % sync_every == 0:
             MyAgent.update_network_model(net_to_update=agent.network2, net_as_source=agent.network)
+
+        # refresh hard-seed pool periodically
+        if args.mix and (episode + 1) % hard_refresh_every == 0:
+            hard_seeds = refresh_hard_seeds()
+            if hard_seeds:
+                print(f'  [hard refresh ep {episode+1}] {len(hard_seeds)} seeds, sample: {hard_seeds[:5]}')
 
         # periodic greedy eval -> save by MEDIAN (Lv6 metric), tiebreak by mean
         if (episode + 1) % eval_every == 0:

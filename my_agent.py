@@ -46,13 +46,12 @@ class MyAgent:
             self.load_model(load_model_path)
 
     # -= Helper: BUILD_STATE =-
-    # raw state dict -> phi (5 floats, normalised) - relative margins for direct danger signal
+    # raw state dict -> phi (5 floats, normalised)
     def build_state(self, state: dict) -> np.ndarray:
         sw = state['screen_width']
         sh = state['screen_height']
         bx = state['bird_x']
         by = state['bird_y']
-        bh = state['bird_height']
         bv = state['bird_velocity']
 
         # find next pipe (one ahead of bird, not yet passed)
@@ -62,30 +61,26 @@ class MyAgent:
                 if next_pipe is None or p['x'] < next_pipe['x']:
                     next_pipe = p
 
-        if next_pipe is None:   # no pipe ahead -> no obstacle (full screen)
+        if next_pipe is None:   # no pipe ahead -> safe defaults (gap = full screen, pipe far)
             pipe_dx = 1.0
-            gap_top_y = 0.0     # no top pipe
-            gap_bot_y = sh      # no bot pipe
+            gap_top = 0.0
+            gap_bot = 1.0
         else:
             pipe_dx = (next_pipe['x'] - bx) / sw
-            gap_top_y = next_pipe['top']
-            gap_bot_y = next_pipe['bottom']
-
-        # signed safety margins (+ve = safe, -ve = danger zone)
-        top_margin = (by - gap_top_y) / sh          # bird below top pipe? +ve safe
-        bot_margin = (gap_bot_y - by - bh) / sh     # bird above bot pipe? +ve safe
+            gap_top = next_pipe['top'] / sh
+            gap_bot = next_pipe['bottom'] / sh
 
         phi = np.array([
-            by / sh,        # bird y abs (for offscreen awareness)
+            by / sh,        # bird y norm
             bv / VEL_NORM,  # bird vel norm
             pipe_dx,        # x dist to pipe
-            top_margin,     # signed dist to top pipe danger
-            bot_margin,     # signed dist to bot pipe danger
+            gap_top,        # gap top y
+            gap_bot,        # gap bot y
         ], dtype=np.float32)
         return phi
 
     # -= Helper: REWARD =-
-    # alive: +1 base - 1.5 * |bird_centre - gap_centre|/sh (stronger align shaping)
+    # alive: +1 base - 0.5 * |bird_centre - gap_centre|/sh (alignment shaping)
     # hit_pipe: -5; offscreen: -10 (off-screen worse - agent didn't try)
     def reward(self, state: dict, phi: np.ndarray) -> float:
         dt = state['done_type']
@@ -108,7 +103,7 @@ class MyAgent:
         else:
             gap_centre = (next_pipe['top'] + next_pipe['bottom']) / 2
         align = abs(bird_centre - gap_centre) / sh  # 0 perfect -> ~1 far
-        return 1.0 - 1.5 * align    # reward ~[-0.5, 1.0] - punish off-centre
+        return 1.0 - 0.5 * align    # reward in ~[0.5, 1.0] (v6 baseline)
 
     # -= Helper: ONEHOT =-
     # action int -> binary mask of len NUM_ACTIONS (mask for fit_step W)

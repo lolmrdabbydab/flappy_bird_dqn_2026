@@ -34,11 +34,14 @@ class MyAgent:
         # each entry: [phi_t, a_t, r_t, q_t+1] (r/q filled in after obs)
         self.storage = deque(maxlen=self.capacity)
 
-        # -= Networks =-
-        # Q (predict + update) - LR 5e-4 (advice #9: try 1e-3 then go lower)
-        self.network = MLPRegression(input_dim=INPUT_DIM, output_dim=NUM_ACTIONS, learning_rate=5e-4)
+        # -= Networks =- (bigger hidden, LR 5e-4)
+        # hidden (200, 600, 200) ~ 970KB - more capacity for Lv6, under 1MB limit
+        HIDDEN = (200, 600, 200)
+        self.network = MLPRegression(input_dim=INPUT_DIM, output_dim=NUM_ACTIONS,
+                                     hidden_dim=HIDDEN, learning_rate=5e-4)
         # Q_f (fixed target, periodic sync from Q)
-        self.network2 = MLPRegression(input_dim=INPUT_DIM, output_dim=NUM_ACTIONS, learning_rate=5e-4)
+        self.network2 = MLPRegression(input_dim=INPUT_DIM, output_dim=NUM_ACTIONS,
+                                      hidden_dim=HIDDEN, learning_rate=5e-4)
         # init Q_f's params w Q's
         MyAgent.update_network_model(net_to_update=self.network2, net_as_source=self.network)
 
@@ -170,12 +173,16 @@ class MyAgent:
         phi_next = self.build_state(state)
         r_t = self.reward(state, phi_next)
 
-        # q_t+1 = 0 if terminal else max_a Q_f(phi_next, a)
+        # q_t+1 = 0 if terminal, else Double DQN:
+        # use Q (online) to PICK action, Q_f (target) to EVALUATE value
+        # -> reduces vanilla DQN's max-bias overestimation
         if state['done']:
             q_next = 0.0
         else:
-            q_vals_f = self.network2.predict(phi_next.reshape(1, -1))[0]
-            q_next = float(np.max(q_vals_f))
+            q_vals_online = self.network.predict(phi_next.reshape(1, -1))[0]
+            a_star = int(np.argmax(q_vals_online))          # Q picks
+            q_vals_target = self.network2.predict(phi_next.reshape(1, -1))[0]
+            q_next = float(q_vals_target[a_star])           # Q_f evaluates
 
         # patch last transition in D w r_t & q_t+1
         if len(self.storage) > 0:

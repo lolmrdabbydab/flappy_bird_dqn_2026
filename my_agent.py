@@ -10,6 +10,7 @@ import random
 # -= Constants =-
 NUM_ACTIONS = 2     # jump=0, do_nothing=1 (quit_game=2 ignored - human only)
 VEL_NORM = 20.0     # rough cap on |bird_velocity| for normalisin
+INPUT_DIM = 8       # bird_y, bird_v, p1_dx, p1_top, p1_bot, p2_dx, p2_top, p2_bot
 
 
 class MyAgent:
@@ -35,9 +36,9 @@ class MyAgent:
 
         # -= Networks =-
         # Q (predict + update)
-        self.network = MLPRegression(input_dim=5, output_dim=NUM_ACTIONS, learning_rate=1e-3)
+        self.network = MLPRegression(input_dim=INPUT_DIM, output_dim=NUM_ACTIONS, learning_rate=1e-3)
         # Q_f (fixed target, periodic sync from Q)
-        self.network2 = MLPRegression(input_dim=5, output_dim=NUM_ACTIONS, learning_rate=1e-3)
+        self.network2 = MLPRegression(input_dim=INPUT_DIM, output_dim=NUM_ACTIONS, learning_rate=1e-3)
         # init Q_f's params w Q's
         MyAgent.update_network_model(net_to_update=self.network2, net_as_source=self.network)
 
@@ -46,7 +47,7 @@ class MyAgent:
             self.load_model(load_model_path)
 
     # -= Helper: BUILD_STATE =-
-    # raw state dict -> phi (5 floats, normalised)
+    # raw state dict -> phi (8 floats, normalised): bird + next 2 pipes for look-ahead
     def build_state(self, state: dict) -> np.ndarray:
         sw = state['screen_width']
         sh = state['screen_height']
@@ -54,28 +55,30 @@ class MyAgent:
         by = state['bird_y']
         bv = state['bird_velocity']
 
-        # find next pipe (one ahead of bird, not yet passed)
-        next_pipe = None
-        for p in state['pipes']:
-            if p['x'] + p['width'] >= bx:   # pipe's right edge still in front of bird
-                if next_pipe is None or p['x'] < next_pipe['x']:
-                    next_pipe = p
+        # collect upcoming pipes (right edge still in front of bird), sorted by x
+        upcoming = [p for p in state['pipes'] if p['x'] + p['width'] >= bx]
+        upcoming.sort(key=lambda p: p['x'])
 
-        if next_pipe is None:   # no pipe ahead -> safe defaults (gap = full screen, pipe far)
-            pipe_dx = 1.0
-            gap_top = 0.0
-            gap_bot = 1.0
-        else:
-            pipe_dx = (next_pipe['x'] - bx) / sw
-            gap_top = next_pipe['top'] / sh
-            gap_bot = next_pipe['bottom'] / sh
+        # encode each pipe as (dx, gap_top, gap_bot) - default = "no pipe far away"
+        def enc(p):
+            if p is None:
+                return 1.0, 0.0, 1.0    # far + full screen gap
+            return (p['x'] - bx) / sw, p['top'] / sh, p['bottom'] / sh
+
+        p1 = upcoming[0] if len(upcoming) >= 1 else None
+        p2 = upcoming[1] if len(upcoming) >= 2 else None
+        p1_dx, p1_top, p1_bot = enc(p1)
+        p2_dx, p2_top, p2_bot = enc(p2)
 
         phi = np.array([
             by / sh,        # bird y norm
             bv / VEL_NORM,  # bird vel norm
-            pipe_dx,        # x dist to pipe
-            gap_top,        # gap top y
-            gap_bot,        # gap bot y
+            p1_dx,          # next pipe x dist
+            p1_top,         # next pipe gap top
+            p1_bot,         # next pipe gap bot
+            p2_dx,          # 2nd pipe x dist (look-ahead)
+            p2_top,         # 2nd pipe gap top
+            p2_bot,         # 2nd pipe gap bot
         ], dtype=np.float32)
         return phi
 

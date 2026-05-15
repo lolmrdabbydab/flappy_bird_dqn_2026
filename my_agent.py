@@ -80,7 +80,7 @@ class MyAgent:
         return phi
 
     # -= Helper: REWARD =-
-    # alive: +1 base - 0.5 * |bird_centre - gap_centre|/sh (alignment shaping)
+    # alive: +1 base - 1.5 * |bird_centre - gap_centre|/sh (stronger align shaping)
     # hit_pipe: -5; offscreen: -10 (off-screen worse - agent didn't try)
     def reward(self, state: dict, phi: np.ndarray) -> float:
         dt = state['done_type']
@@ -103,7 +103,7 @@ class MyAgent:
         else:
             gap_centre = (next_pipe['top'] + next_pipe['bottom']) / 2
         align = abs(bird_centre - gap_centre) / sh  # 0 perfect -> ~1 far
-        return 1.0 - 0.5 * align    # reward in ~[0.5, 1.0]
+        return 1.0 - 1.5 * align    # reward ~[-0.5, 1.0] - punish off-centre
 
     # -= Helper: ONEHOT =-
     # action int -> binary mask of len NUM_ACTIONS (mask for fit_step W)
@@ -234,13 +234,18 @@ if __name__ == '__main__':
     parser.add_argument('--level', type=int, default=1)
     parser.add_argument('--episodes', type=int, default=2000)
     parser.add_argument('--show', action='store_true')   # show pygame window (slow)
-    parser.add_argument('--load', type=str, default=None)       # continue from existing ckpt
-    parser.add_argument('--eps_start', type=float, default=None) # override initial eps
+    parser.add_argument('--load', type=str, default=None)       
+    parser.add_argument('--eps_start', type=float, default=None)
     args = parser.parse_args()
 
     # -= Training =-
-    env = FlappyBirdEnv(config_file_path='config.yml', show_screen=args.show, level=args.level, game_length=10)
+    # game_length=50 -> bird practises long streaks (matches Lv5 Gradescope eval)
+    env = FlappyBirdEnv(config_file_path='config.yml', show_screen=args.show, level=args.level, game_length=50)
     agent = MyAgent(show_screen=args.show, load_model_path=args.load)
+
+    # fixed eval seeds -> deterministic, fair compare across snapshots, Gradescope-like
+    _eval_rng = random.Random(42)
+    EVAL_SEEDS = [_eval_rng.randint(0, 9999) for _ in range(10)]
     # sync Q_f w loaded Q + override eps if continuing training
     if args.load is not None:
         MyAgent.update_network_model(net_to_update=agent.network2, net_as_source=agent.network)
@@ -250,21 +255,28 @@ if __name__ == '__main__':
         print(f'Override eps_start = {agent.epsilon}')
 
     best_eval_mean = -float('inf')      # save model only on eval improvement
+    best_eval_max = -float('inf')       # track max too (Lv5 grading uses max)
     sync_every = 5                      # Q_f <- Q every N eps
     clear_every = 5                     # wipe D every N eps (stored q's grow stale)
     eval_every = 50                     # run eval batch every N eps
-    eval_episodes = 5                   # greedy eval games per check
 
-    # -= Init best from loaded model =- (so continuation only saves if it beats baseline)
-    if args.load is not None:
+    # -= Robust eval -> fresh seeds, fixed across runs (Gradescope-like) =-
+    def run_eval():
         agent.mode = 'eval'
-        init_scores = []
-        for _ in range(eval_episodes):
+        sc = []
+        for sd in EVAL_SEEDS:
+            env.reset_random_seed(sd)
             env.play(player=agent)
-            init_scores.append(env.score)
+            sc.append(env.score)
         agent.mode = 'train'
+        return sc
+
+    # -= Init best from loaded model =-
+    if args.load is not None:
+        init_scores = run_eval()
         best_eval_mean = float(np.mean(init_scores))
-        print(f'Baseline eval mean of loaded model: {best_eval_mean:.2f} scores={init_scores}')
+        best_eval_max = int(np.max(init_scores))
+        print(f'Baseline loaded: mean={best_eval_mean:.2f} max={best_eval_max} scores={init_scores}')
 
     for episode in range(args.episodes):
         env.play(player=agent)
@@ -285,20 +297,19 @@ if __name__ == '__main__':
 
         # periodic greedy eval -> store best model based on your judgement
         if (episode + 1) % eval_every == 0:
-            agent.mode = 'eval'             # tmp switch -> pure argmax
-            eval_scores = []
-            for _ in range(eval_episodes):
-                env.play(player=agent)
-                eval_scores.append(env.score)
-            agent.mode = 'train'
+            eval_scores = run_eval()
             mean_eval = float(np.mean(eval_scores))
-            if mean_eval > best_eval_mean:
-                best_eval_mean = mean_eval
+            max_eval = int(np.max(eval_scores))
+            # save if EITHER mean OR max improves (Lv5 cares about max, Lv1-2 about mean)
+            improved = mean_eval > best_eval_mean or max_eval > best_eval_max
+            if improved:
+                best_eval_mean = max(best_eval_mean, mean_eval)
+                best_eval_max = max(best_eval_max, max_eval)
                 agent.save_model(path='my_model.ckpt')
-                print(f'  *** ep {episode+1} new best eval mean={mean_eval:.2f} scores={eval_scores} ***')
+                print(f'  *** ep {episode+1} new best: mean={mean_eval:.2f} max={max_eval} scores={eval_scores} ***')
 
         if (episode + 1) % 50 == 0 or episode < 5:
-            print(f'ep {episode+1:4d} | tr_score {env.score:3d} | mile {env.mileage:5d} | best_eval {best_eval_mean:.2f} | eps {agent.epsilon:.4f}')
+            print(f'ep {episode+1:4d} | tr_sc {env.score:3d} | mile {env.mileage:5d} | best mean={best_eval_mean:.2f} max={best_eval_max} | eps {agent.epsilon:.4f}')
 
     # the below resembles how we evaluate your agent
     env2 = FlappyBirdEnv(config_file_path='config.yml', show_screen=False, level=args.level)

@@ -46,12 +46,13 @@ class MyAgent:
             self.load_model(load_model_path)
 
     # -= Helper: BUILD_STATE =-
-    # raw state dict -> phi (5 floats, normalised)
+    # raw state dict -> phi (5 floats, normalised) - relative margins for direct danger signal
     def build_state(self, state: dict) -> np.ndarray:
         sw = state['screen_width']
         sh = state['screen_height']
         bx = state['bird_x']
         by = state['bird_y']
+        bh = state['bird_height']
         bv = state['bird_velocity']
 
         # find next pipe (one ahead of bird, not yet passed)
@@ -61,21 +62,25 @@ class MyAgent:
                 if next_pipe is None or p['x'] < next_pipe['x']:
                     next_pipe = p
 
-        if next_pipe is None:   # no pipe ahead -> safe defaults (gap = full screen, pipe far)
+        if next_pipe is None:   # no pipe ahead -> no obstacle (full screen)
             pipe_dx = 1.0
-            gap_top = 0.0
-            gap_bot = 1.0
+            gap_top_y = 0.0     # no top pipe
+            gap_bot_y = sh      # no bot pipe
         else:
             pipe_dx = (next_pipe['x'] - bx) / sw
-            gap_top = next_pipe['top'] / sh
-            gap_bot = next_pipe['bottom'] / sh
+            gap_top_y = next_pipe['top']
+            gap_bot_y = next_pipe['bottom']
+
+        # signed safety margins (+ve = safe, -ve = danger zone)
+        top_margin = (by - gap_top_y) / sh          # bird below top pipe? +ve safe
+        bot_margin = (gap_bot_y - by - bh) / sh     # bird above bot pipe? +ve safe
 
         phi = np.array([
-            by / sh,        # bird y norm
+            by / sh,        # bird y abs (for offscreen awareness)
             bv / VEL_NORM,  # bird vel norm
             pipe_dx,        # x dist to pipe
-            gap_top,        # gap top y
-            gap_bot,        # gap bot y
+            top_margin,     # signed dist to top pipe danger
+            bot_margin,     # signed dist to bot pipe danger
         ], dtype=np.float32)
         return phi
 
